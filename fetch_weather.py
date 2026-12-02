@@ -11,7 +11,7 @@
 """
 
 import json, yaml, sys, os, time, logging, traceback
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from urllib.request import urlopen
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
@@ -61,15 +61,70 @@ LAG = CFG["basin_lag"]
 FORECAST_DAYS = 5  # D → D+4
 API_DAYS      = 5
 FORECAST_URL  = "https://api.open-meteo.com/v1/forecast"
+FALLBACK_URL  = "https://single-runs-api.open-meteo.com/v1/forecast"  # 同源另一入口，实测同一 run 数值一致
 ARCHIVE_URL   = "https://archive-api.open-meteo.com/v1/archive"
 API_TIMEOUT   = 10
 API_RETRIES   = 1
+PROBE_TIMEOUT   = 5     # 入口预检：5s 内判死，不再逐请求各烧 22s
+BATCH_RETRY_WAIT = 60   # 整批重试前的等待
+RETRY_BUDGET_SEC = 90   # 首批耗时超过 90s 就不再重试：慢失败重试只会更慢，且会拖进 09:12 起的密集任务
+
+_PROBE_QS = ("?latitude=30.57&longitude=104.06&hourly=temperature_2m"
+             "&forecast_days=1&models=ecmwf_ifs&timezone=Asia/Shanghai")
+_ERR_COUNTER = defaultdict(int)
 
 # ═══════════════════════════════════════════
 # ① 数据层 — API 调用
 # ═══════════════════════════════════════════
 
-def _api_fetch(lat, lon, model=None, archive=False):
+def _now_hm():
+    """实际生成时刻，用于所有对外时间戳（禁止写死 08:30）。"""
+    return datetime.now().strftime("%H:%M")
+
+
+def _quick_ok(url, timeout):
+    """轻量连通性探测：只要拿到 200 就算通。"""
+    try:
+        with urlopen(url, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _utc_run_candidates(n=4):
+    """由近及远列出 6 小时模式时次（UTC 00/06/12/18）。"""
+    now = datetime.utcnow()
+    base = now.replace(minute=0, second=0, microsecond=0)
+    base -= timedelta(hours=base.hour % 6)
+    return [(base - timedelta(hours=6 * i)).strftime("%Y-%m-%dT%H:%M") for i in range(n)]
+
+
+def _probe_source():
+    """选定本次运行的数据入口，返回 (base_url, run|None, ok)。
+
+    主域名在 PROBE_TIMEOUT 内无响应时，切到 single-runs-api（同一数据源的另一个
+    入口，实测同一 run 与主域名数值完全一致），并锁定最近一个可用 run。
+    2026-11-14 08:30 事故：api.open-meteo.com 解析到不可达 IP，80 个请求各烧 22s
+    才失败，整批白等 188s。预检把这一段压到 5s 以内。
+
+    ok=False 表示两个入口都探不通，此时上层不做整批重试（重试也取不到值，
+    只会把 morning 窗口的耗时拉长）。
+    """
+    if _quick_ok(FORECAST_URL + _PROBE_QS, PROBE_TIMEOUT):
+        log.info("入口: 主域名 api.open-meteo.com 正常")
+        return FORECAST_URL, None, True
+
+    log.warning(f"入口: 主域名 {PROBE_TIMEOUT}s 无响应，切兜底 single-runs-api")
+    for run in _utc_run_candidates():
+        if _quick_ok(f"{FALLBACK_URL}{_PROBE_QS}&run={run}", PROBE_TIMEOUT):
+            log.info(f"入口: 兜底可用 run={run}")
+            return FALLBACK_URL, run, True
+
+    log.error("入口: 主域名与兜底均不可用，按原路径继续（不做整批重试）")
+    return FORECAST_URL, None, False
+
+
+def _api_fetch(lat, lon, model=None, archive=False, base_url=None, run=None):
     """单站单模型拉取，带超时+重试。失败抛异常，由上层捕获。"""
     for attempt in range(API_RETRIES + 1):
         try:
@@ -88,10 +143,12 @@ def _api_fetch(lat, lon, model=None, archive=False):
                           f"&hourly=temperature_2m,precipitation,shortwave_radiation,wind_speed_80m,cloud_cover"
                           f"&timezone=Asia/Shanghai&forecast_days={API_DAYS}")
                 if model: params += f"&models={model}"
-                url = f"{FORECAST_URL}?{params}"
+                url = f"{base_url or FORECAST_URL}?{params}"
+                if run: url += f"&run={run}"
             with urlopen(url, timeout=API_TIMEOUT) as resp:
                 return json.loads(resp.read().decode())
-        except Exception:
+        except Exception as e:
+            _ERR_COUNTER[f"{type(e).__name__}: {str(e)[:60]}"] += 1
             if attempt < API_RETRIES:
                 time.sleep(2)
     raise RuntimeError(f"API 失败 lat={lat} lon={lon} model={model} archive={archive}")
@@ -117,12 +174,12 @@ def _parse_forecast(data):
         winds  = [v["wind"] for v in vals if v["wind"] is not None]
         clouds = [v["cloud"] for v in vals if v["cloud"] is not None]
         result[day] = {
-            "high":  max(temps) if temps else 0,
-            "low":   min(temps) if temps else 0,
-            "rain":  sum(rains) if rains else 0,
-            "rad":   sum(rads)/len(rads) if rads else 0,
-            "wind":  sum(winds)/len(winds)/3.6 if winds else 0,  # km/h→m/s
-            "cloud": sum(clouds)/len(clouds) if clouds else 0,
+            "high":  max(temps) if temps else None,
+            "low":   min(temps) if temps else None,
+            "rain":  sum(rains) if rains else None,
+            "rad":   sum(rads)/len(rads) if rads else None,
+            "wind":  sum(winds)/len(winds)/3.6 if winds else None,  # km/h→m/s
+            "cloud": sum(clouds)/len(clouds) if clouds else None,
         }
     return result
 
@@ -166,19 +223,21 @@ def fetch_all():
     """
     stations = _build_station_list()
     total = len(stations)
-    quality = {"ecmwf_ok": 0, "cma_ok": 0, "archive_ok": 0, "total": total, "failed": []}
-    results = {}
-    
+    t0 = time.time()
+    src = {"url": None, "run": None}   # 本次运行实际使用的入口，由 _probe_source 决定
+
     def _one_station(st):
         r = {}
         # ECMWF
         try:
-            r["ecmwf"] = _parse_forecast(_api_fetch(st["lat"], st["lon"], model="ecmwf_ifs"))
+            r["ecmwf"] = _parse_forecast(_api_fetch(st["lat"], st["lon"], model="ecmwf_ifs",
+                                                    base_url=src["url"], run=src["run"]))
         except Exception:
             r["ecmwf"] = None
         # CMA
         try:
-            r["cma"] = _parse_forecast(_api_fetch(st["lat"], st["lon"], model="cma_grapes_global"))
+            r["cma"] = _parse_forecast(_api_fetch(st["lat"], st["lon"], model="cma_grapes_global",
+                                                  base_url=src["url"], run=src["run"]))
         except Exception:
             r["cma"] = None
         # Archive
@@ -187,23 +246,47 @@ def fetch_all():
         except Exception:
             r["archive"] = None
         return st["name"], r
-    
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        futures = {pool.submit(_one_station, st): st["name"] for st in stations}
-        for fut in as_completed(futures):
-            try:
-                name, r = fut.result()
-                results[name] = r
-                if r.get("ecmwf"): quality["ecmwf_ok"] += 1
-                if r.get("cma"):   quality["cma_ok"] += 1
-                if r.get("archive"): quality["archive_ok"] += 1
-            except Exception:
-                name = futures[fut]
-                quality["failed"].append(name)
-    
-    quality["ecmwf_fail"] = total - quality["ecmwf_ok"]
-    quality["cma_fail"]   = total - quality["cma_ok"]
-    quality["archive_fail"] = total - quality["archive_ok"]
+
+    def _run_batch():
+        results = {}
+        quality = {"ecmwf_ok": 0, "cma_ok": 0, "archive_ok": 0, "total": total, "failed": []}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {}
+            for st in stations:
+                futures[pool.submit(_one_station, st)] = st["name"]
+                time.sleep(0.3)  # 错峰提交：压低瞬时并发，避免触发限流
+            for fut in as_completed(futures):
+                try:
+                    name, r = fut.result()
+                    results[name] = r
+                    if r.get("ecmwf"): quality["ecmwf_ok"] += 1
+                    if r.get("cma"):   quality["cma_ok"] += 1
+                    if r.get("archive"): quality["archive_ok"] += 1
+                except Exception:
+                    quality["failed"].append(futures[fut])
+        quality["ecmwf_fail"] = total - quality["ecmwf_ok"]
+        quality["cma_fail"]   = total - quality["cma_ok"]
+        quality["archive_fail"] = total - quality["archive_ok"]
+        if _ERR_COUNTER:
+            log.warning(f"请求失败类型统计: {dict(_ERR_COUNTER)}")
+        return results, quality
+
+    src["url"], src["run"], probe_ok = _probe_source()
+    results, quality = _run_batch()
+
+    # 整批全失败 → 重探入口再跑一次。两个约束：
+    #   1) 只在预检通过的前提下重试（两个入口都探不通时重试没有意义，只会拖长耗时）
+    #   2) 起跑后 RETRY_BUDGET_SEC 内才允许，避免挤占 09:12 起的密集任务
+    _rate_e = quality["ecmwf_ok"] / total if total else 0
+    _rate_c = quality["cma_ok"] / total if total else 0
+    if probe_ok and min(_rate_e, _rate_c) < 0.5 \
+            and time.time() - t0 < RETRY_BUDGET_SEC:
+        log.warning(f"模型成功率偏低（ECMWF {_rate_e:.0%} / CMA {_rate_c:.0%}，"
+                    f"已用 {time.time()-t0:.0f}s），{BATCH_RETRY_WAIT}s 后重探入口整批重跑一次")
+        time.sleep(BATCH_RETRY_WAIT)
+        src["url"], src["run"], _ = _probe_source()
+        results, quality = _run_batch()
+
     return {"results": results, "quality": quality}
 
 # ═══════════════════════════════════════════
@@ -218,9 +301,35 @@ def _fc(results, name, model="ecmwf"):
     keys = [(today + timedelta(days=i)).isoformat() for i in range(FORECAST_DAYS)]  # D→D+4
     return [m.get(k, {}) for k in keys]
 
-def _fv(results, name, model, field, default=0):
-    """安全取某站某模型某字段的逐日值列表"""
+def _fv(results, name, model, field, default=None):
+    """安全取某站某模型某字段的逐日值列表（缺测=None，不再按 0 兜底）"""
     return [d.get(field, default) if d else default for d in _fc(results, name, model)]
+
+
+def _mx(*vals):
+    """可用值取最大；全缺返回 None"""
+    xs = [v for v in vals if v is not None]
+    return max(xs) if xs else None
+
+
+def _mn(*vals):
+    xs = [v for v in vals if v is not None]
+    return min(xs) if xs else None
+
+
+def _avg(*vals):
+    xs = [v for v in vals if v is not None]
+    return sum(xs) / len(xs) if xs else None
+
+
+def _sm(vals):
+    xs = [v for v in vals if v is not None]
+    return sum(xs) if xs else None
+
+
+def _fmt(v, spec=".0f", unit=""):
+    """None → 无数据，避免缺测被显示成 0（如无雨）"""
+    return "无数据" if v is None else f"{v:{spec}}{unit}"
 
 def _archive_val(results, name, field):
     """去年同期某字段逐日值"""
@@ -234,23 +343,27 @@ def _archive_val(results, name, field):
     return vals
 
 def _temp_icon(high):
+    if high is None: return ""
     if high >= TH["temperature"]["forced_cooling"]: return "⚡"
     if high >= TH["temperature"]["cooling_support"]: return "🔥"
     if high >= TH["temperature"]["mild_cooling"]: return "🟡"
     return "🟢"
 
 def _rain_dir(rain):
+    if rain is None: return "无数据"
     if rain >= TH["rainfall"]["large"]:  return "↑较大"
     if rain >= TH["rainfall"]["medium"]: return "↑中幅"
     if rain >= TH["rainfall"]["small"]:  return "↑小幅"
     return "平稳"
 
 def _solar_judge(rad):
+    if rad is None: return "无数据"
     if rad >= TH["radiation"]["strong"]: return "压价明显"
     if rad >= TH["radiation"]["normal"]: return "正常"
     return "偏弱"
 
 def _wind_judge(wind):
+    if wind is None: return "无数据"
     if wind >= TH["wind"]["strong"]: return "强"
     if wind >= TH["wind"]["normal"]: return "正常"
     if wind >= TH["wind"]["low"]:    return "偏低"
@@ -264,44 +377,48 @@ def _divergence(v1, v2):
     return abs(v1 - v2) / avg > 0.3
 
 def _build_judgements(results):
-    """生成综合研判文本 — Markdown 和 Web 共用"""
+    """生成综合研判文本 — Markdown 和 Web 共用（缺测显式跳过，不按 0 处理）"""
     cd_eh = _fv(results, "成都", "ecmwf", "high")
     cd_ch = _fv(results, "成都", "cma", "high")
     fc_line = TH["temperature"]["forced_cooling"]
-    t0, t1, t2 = max(cd_eh[0], cd_ch[0]), max(cd_eh[1], cd_ch[1]), max(cd_eh[2], cd_ch[2])
+    t0, t1, t2 = _mx(cd_eh[0], cd_ch[0]), _mx(cd_eh[1], cd_ch[1]), _mx(cd_eh[2], cd_ch[2])
     judgements = []
-    
-    if t0 >= fc_line and t1 >= fc_line - 2:
-        s = f"❶ 今明高温支撑晚峰→D+1~D+2偏紧"
-        if t2 < 30: s += "，后天降温→D+3负荷回落"
+
+    if t0 is not None and t1 is not None and t0 >= fc_line and t1 >= fc_line - 2:
+        s = "❶ 今明高温支撑晚峰→D+1~D+2偏紧"
+        if t2 is not None and t2 < 30: s += "，后天降温→D+3负荷回落"
         judgements.append(s)
-    elif t2 < 30:
-        judgements.append(f"❶ 后天降温→D+3负荷回落")
-    
+    elif t2 is not None and t2 < 30:
+        judgements.append("❶ 后天降温→D+3负荷回落")
+
     for rs in CFG.get("reservoirs", []):
         if len(rs) > 4 and rs[4]:
             er = _fv(results, rs[0], "ecmwf", "rain")[0]
             cr = _fv(results, rs[0], "cma", "rain")[0]
-            avg = (er+cr)/2; lag = LAG.get(rs[3], "")
-            if avg >= TH["rainfall"]["medium"]:
+            avg = _avg(er, cr); lag = LAG.get(rs[3], "")
+            if avg is not None and avg >= TH["rainfall"]["medium"]:
                 div = " ⚠分歧" if _divergence(er, cr) else ""
                 judgements.append(f"❷ {rs[0]}{lag}{avg:.0f}mm{div}→入库改善偏空")
                 break
-    
-    total_rain = sum(_fv(results, r[0], "ecmwf", "rain")[0] for r in CFG.get("reservoirs", []))
-    if total_rain < 30:
-        judgements.append(f"❸ 降雨整体偏少→来水无突变")
+
+    total_rain = _sm([_fv(results, r[0], "ecmwf", "rain")[0] for r in CFG.get("reservoirs", [])])
+    if total_rain is None:
+        judgements.append("❸ 降雨数据缺失→来水无法判断")
+    elif total_rain < 30:
+        judgements.append("❸ 降雨整体偏少→来水无突变")
     else:
-        judgements.append(f"❸ 关注来水增加后的偏空压力")
-    
+        judgements.append("❸ 关注来水增加后的偏空压力")
+
     ly_high = _archive_val(results, "成都", "high")
-    if ly_high[0] is not None:
-        diff = max(cd_eh[0], cd_ch[0]) - ly_high[0]
+    cur_high = _mx(cd_eh[0], cd_ch[0])
+    if cur_high is not None and ly_high[0] is not None:
+        diff = cur_high - ly_high[0]
         if abs(diff) >= 3:
             warmer = "强于" if diff > 0 else "弱于"
             judgements.append(f"❹ 今年高温{warmer}去年(+{abs(diff):.0f}°C→供需偏紧)")
-    
+
     return judgements
+
 
 def _quality_tag(q):
     e = q["ecmwf_ok"]; c = q["cma_ok"]; a = q["archive_ok"]; t = q["total"]
@@ -316,68 +433,72 @@ def _quality_tag(q):
 # ═══════════════════════════════════════════
 
 def format_markdown(fetched):
-    """生成 WeChat Markdown 简报"""
+    """生成 WeChat Markdown 简报（缺测显示 无数据，不按 0 处理）"""
     results = fetched["results"]
     quality = fetched["quality"]
     today = date.today()
     today_str = today.strftime("%m-%d")
     td = today_str
-    
+
     # ─── 全模型挂了的兜底 ───
     if quality["ecmwf_ok"] == 0 and quality["cma_ok"] == 0:
-        return f"━━━ 四川交易天气简报 {td} ━━━\n\n⚠ 气象数据暂不可用\n请参考昨日报告或手动查看中央气象台\n\n生成时间: {td} 08:30"
+        return f"━━━ 四川交易天气简报 {td} ━━━\n\n⚠ 气象数据暂不可用\n请参考昨日报告或手动查看中央气象台\n\n生成时间: {td} {_now_hm()}"
 
     lines = [f"━━━ 四川交易天气简报 {td} ━━━"]
-    
+
     # ─── 📌 概况 ───
     cd_eh = _fv(results, "成都", "ecmwf", "high")
     cd_ch = _fv(results, "成都", "cma", "high")
-    
-    hot_count = sum(1 for hs in CFG.get("basin_hotspots", [])
-                    if max(_fv(results, hs[0], "ecmwf", "high")[0],
-                           _fv(results, hs[0], "cma", "high")[0]) >= TH["temperature"]["forced_cooling"])
-    
-    max_r_st, max_r_v = "", 0
+
+    hot_count = 0
+    for hs in CFG.get("basin_hotspots", []):
+        _v = _mx(_fv(results, hs[0], "ecmwf", "high")[0], _fv(results, hs[0], "cma", "high")[0])
+        if _v is not None and _v >= TH["temperature"]["forced_cooling"]:
+            hot_count += 1
+
+    max_r_st, max_r_v, rain_has = "", None, False
     for rs in CFG.get("reservoirs", []):
         er = _fv(results, rs[0], "ecmwf", "rain")[0]
         cr = _fv(results, rs[0], "cma", "rain")[0]
-        avg = (er+cr)/2
-        if avg > max_r_v: max_r_v = avg; max_r_st = rs[0]
-    
+        avg = _avg(er, cr)
+        if avg is None: continue
+        rain_has = True
+        if max_r_v is None or avg > max_r_v:
+            max_r_v = avg; max_r_st = rs[0]
+
     parts = []
-    t0, t1, t2 = max(cd_eh[0], cd_ch[0]), max(cd_eh[1], cd_ch[1]), max(cd_eh[2], cd_ch[2])
-    if t0 >= TH["temperature"]["cooling_support"]: parts.append("今明高温" if t1 >= TH["temperature"]["cooling_support"] else "今天高温")
-    if t2 < 30: parts.append("后天降温")
+    t0, t1, t2 = _mx(cd_eh[0], cd_ch[0]), _mx(cd_eh[1], cd_ch[1]), _mx(cd_eh[2], cd_ch[2])
+    if t0 is not None and t0 >= TH["temperature"]["cooling_support"]:
+        parts.append("今明高温" if (t1 is not None and t1 >= TH["temperature"]["cooling_support"]) else "今天高温")
+    if t2 is not None and t2 < 30: parts.append("后天降温")
     fc_label = TH["temperature"]["forced_cooling"]; parts.append(f"≥{fc_label}°C {hot_count}站")
-    parts.append(f"{max_r_st}雨{max_r_v:.0f}mm" if max_r_st else "无明显降雨")
+    parts.append(f"{max_r_st}雨{max_r_v:.0f}mm" if rain_has else "降雨无数据")
     lines.append(f"\n📌 概况  {' | '.join(parts)}")
-    
+
     # ─── 🌡️ 负荷城市 ───
     lines.append(f"\n🌡️ 负荷城市（D→D+2 气温 ECMWF/CMA）")
     for st in CFG.get("load_cities", []):
         eh = _fv(results, st[0], "ecmwf", "high")
         ch = _fv(results, st[0], "cma", "high")
-        if all(h==0 for h in eh[:3]+ch[:3]): continue
-        e_part = "/".join(f"{h:.0f}" for h in eh[:3]) if any(h for h in eh[:3]) else "-"
-        c_part = "/".join(f"{h:.0f}" for h in ch[:3]) if any(h for h in ch[:3]) else "-"
-        icons = "".join(_temp_icon(max(eh[i], ch[i])) for i in range(3) if eh[i] or ch[i])
+        if not any(v is not None for v in eh[:3] + ch[:3]): continue
+        e_part = "/".join(_fmt(h) for h in eh[:3]) if any(v is not None for v in eh[:3]) else "无数据"
+        c_part = "/".join(_fmt(h) for h in ch[:3]) if any(v is not None for v in ch[:3]) else "无数据"
+        icons = "".join(_temp_icon(_mx(eh[i], ch[i])) for i in range(3) if _mx(eh[i], ch[i]) is not None)
         lines.append(f"  {st[0]:4s}  {e_part}  |  {c_part}  {icons}")
-    
+
     hs_parts = []
     for st in CFG.get("basin_hotspots", []):
-        eh = _fv(results, st[0], "ecmwf", "high")[0]
-        ch = _fv(results, st[0], "cma", "high")[0]
-        hs_parts.append(f"{st[0]}{max(eh,ch):.0f}")
+        _v = _mx(_fv(results, st[0], "ecmwf", "high")[0], _fv(results, st[0], "cma", "high")[0])
+        hs_parts.append(f"{st[0]}{_fmt(_v)}")
     lines.append(f"  盆地: {' '.join(hs_parts)}°C")
-    
+
     ind_parts = []
     for st in CFG.get("industrial_zones", []):
-        eh = _fv(results, st[0], "ecmwf", "high")[0]
-        ch = _fv(results, st[0], "cma", "high")[0]
-        ind_parts.append(f"{st[0]}{max(eh,ch):.0f}")
+        _v = _mx(_fv(results, st[0], "ecmwf", "high")[0], _fv(results, st[0], "cma", "high")[0])
+        ind_parts.append(f"{st[0]}{_fmt(_v)}")
     lines.append(f"  工业区: {' '.join(ind_parts)}°C")
     lines.append(f"  ≥{fc_label}°C站次: 今{hot_count}站")
-    
+
     # ─── 💧 水电区域 ───
     lines.append(f"\n💧 水电区域（降雨mm→入库滞后 / ECMWF·CMA）")
     for rs in CFG.get("reservoirs", []):
@@ -388,40 +509,39 @@ def format_markdown(fetched):
         edir = _rain_dir(er); cdir = _rain_dir(cr)
         div = " ⚠" if _divergence(er, cr) else ""
         pillar = "🔷" if len(rs) > 4 and rs[4] else "  "
-        lines.append(f"  {pillar}{rs[0]:6s}  E{er:4.0f}/C{cr:3.0f}mm  {lag:5s}  {edir}/{cdir}{div}")
-    
+        lines.append(f"  {pillar}{rs[0]:6s}  E{_fmt(er)}/C{_fmt(cr)}mm  {lag:5s}  {edir}/{cdir}{div}")
+
     up_parts = []
     for st in CFG.get("upstream", []):
-        er = _fv(results, st[0], "ecmwf", "rain")[0]
-        cr = _fv(results, st[0], "cma", "rain")[0]
-        up_parts.append(f"{st[0]}{max(er,cr):.0f}")
+        _v = _mx(_fv(results, st[0], "ecmwf", "rain")[0], _fv(results, st[0], "cma", "rain")[0])
+        up_parts.append(f"{st[0]}{_fmt(_v)}")
     lines.append(f"  上游: {' '.join(up_parts)}mm")
-    
+
     snow_parts = []; snow_ok = True
     for st in CFG.get("snowmelt", []):
-        el = _fv(results, st[0], "ecmwf", "low")[0]; cl = _fv(results, st[0], "cma", "low")[0]
-        mn = min(el, cl); snow_parts.append(f"{st[0]}{mn:.0f}")
-        if mn < 0: snow_ok = False
+        mn = _mn(_fv(results, st[0], "ecmwf", "low")[0], _fv(results, st[0], "cma", "low")[0])
+        snow_parts.append(f"{st[0]}{_fmt(mn)}")
+        if mn is not None and mn < 0: snow_ok = False
     lines.append(f"  🏔 融雪: {' '.join(snow_parts)}°C → {'正常' if snow_ok else '⚠低温'}")
-    
+
     # ─── ☀️ 光伏 ───
     lines.append(f"\n☀️ 光伏（辐照度W/m² D→D+1 / ECMWF·CMA）")
     for st in CFG.get("solar", []):
         er = _fv(results, st[0], "ecmwf", "rad"); cr = _fv(results, st[0], "cma", "rad")
-        lines.append(f"  {st[0]:6s}  E{er[0]:4.0f}→{er[1]:4.0f}/C{cr[0]:4.0f}→{cr[1]:4.0f}  {_solar_judge(er[0])}/{_solar_judge(cr[0])}")
-    
+        lines.append(f"  {st[0]:6s}  E{_fmt(er[0])}→{_fmt(er[1])}/C{_fmt(cr[0])}→{_fmt(cr[1])}  {_solar_judge(er[0])}/{_solar_judge(cr[0])}")
+
     # ─── 💨 风电 ───
     lines.append(f"\n💨 风电（风速m/s D→D+1 / ECMWF·CMA）")
     for st in CFG.get("wind_farms", []):
         ew = _fv(results, st[0], "ecmwf", "wind"); cw = _fv(results, st[0], "cma", "wind")
-        lines.append(f"  {st[0]:6s}  E{ew[0]:3.1f}→{ew[1]:3.1f}/C{cw[0]:3.1f}→{cw[1]:3.1f}  {_wind_judge(ew[0])}/{_wind_judge(cw[0])}")
-    
+        lines.append(f"  {st[0]:6s}  E{_fmt(ew[0], '.1f')}→{_fmt(ew[1], '.1f')}/C{_fmt(cw[0], '.1f')}→{_fmt(cw[1], '.1f')}  {_wind_judge(ew[0])}/{_wind_judge(cw[0])}")
+
     # ─── 📊 综合研判 ───
     lines.append(f"\n📊 综合研判")
     for j in _build_judgements(results):
         lines.append(f"  {j}")
-    
-    lines.append(f"\n数据: ECMWF+CMA | {_quality_tag(quality)} | {td} 08:30")
+
+    lines.append(f"\n数据: ECMWF+CMA | {_quality_tag(quality)} | {td} {_now_hm()}")
     lines.append("🌐 Web仪表盘\nhttp://118.24.77.156:18080/weather/")
     return "\n".join(lines)
 
@@ -431,82 +551,78 @@ def format_markdown(fetched):
 # ═══════════════════════════════════════════
 
 def _build_dashboard_data(fetched):
-    """构建 ECharts 仪表盘所需的完整 JSON 数据"""
+    """构建 ECharts 仪表盘所需的完整 JSON 数据（缺测=None，图表显示断点）"""
     results = fetched["results"]
     today = date.today()
-    day_labels = [(today + timedelta(days=i)).strftime("%m/%d") for i in range(FORECAST_DAYS)]  # D→D+4
-    
+    day_labels = [(today + timedelta(days=i)).strftime("%m/%d") for i in range(FORECAST_DAYS)]
+
     # ── 温度卡片 ──
     temp_cards = []
     for st in CFG.get("load_cities", []):
         eh = _fv(results, st[0], "ecmwf", "high")
         ch = _fv(results, st[0], "cma", "high")
-        if all(h==0 for h in eh[:FORECAST_DAYS]) and all(h==0 for h in ch[:FORECAST_DAYS]): continue
-        mx = max(eh[0], ch[0])
-        icon = _temp_icon(mx)
-        temp_cards.append({"name": st[0], "temp": int(mx), "icon": icon})
-    
+        if not any(v is not None for v in eh[:FORECAST_DAYS] + ch[:FORECAST_DAYS]): continue
+        mx = _mx(eh[0], ch[0])
+        if mx is None: continue
+        temp_cards.append({"name": st[0], "temp": int(mx), "icon": _temp_icon(mx)})
+
     # ── 温度趋势(D→D+4) ──
     temp_trend = {"days": day_labels, "series": []}
     for st in CFG.get("load_cities", []):
         eh = _fv(results, st[0], "ecmwf", "high")
         ch = _fv(results, st[0], "cma", "high")
-        if all(h==0 for h in eh[:FORECAST_DAYS]) and all(h==0 for h in ch[:FORECAST_DAYS]): continue
-        temp_trend["series"].append({"name": f"{st[0]}(E)", "data": [round(h,1) for h in eh[:FORECAST_DAYS]], "type": "ecmwf"})
-        temp_trend["series"].append({"name": f"{st[0]}(C)", "data": [round(h,1) for h in ch[:FORECAST_DAYS]], "type": "cma"})
-    
+        if not any(v is not None for v in eh[:FORECAST_DAYS] + ch[:FORECAST_DAYS]): continue
+        temp_trend["series"].append({"name": f"{st[0]}(E)", "data": [None if h is None else round(h,1) for h in eh[:FORECAST_DAYS]], "type": "ecmwf"})
+        temp_trend["series"].append({"name": f"{st[0]}(C)", "data": [None if h is None else round(h,1) for h in ch[:FORECAST_DAYS]], "type": "cma"})
+
     # ── 水库降雨 ──
     rain_data = {"stations": [], "ecmwf": [], "cma": []}
     for rs in CFG.get("reservoirs", []):
         er = _fv(results, rs[0], "ecmwf", "rain")[0]
         cr = _fv(results, rs[0], "cma", "rain")[0]
         rain_data["stations"].append(rs[0])
-        rain_data["ecmwf"].append(round(max(er,0), 1))
-        rain_data["cma"].append(round(max(cr,0), 1))
-    
+        rain_data["ecmwf"].append(None if er is None else round(max(er,0), 1))
+        rain_data["cma"].append(None if cr is None else round(max(cr,0), 1))
+
     # ── 融雪 ──
     snow = []
     snow_ok = True
     for st in CFG.get("snowmelt", []):
-        el = _fv(results, st[0], "ecmwf", "low")[0]
-        cl = _fv(results, st[0], "cma", "low")[0]
-        mn = int(min(el, cl))
-        if mn < 0: snow_ok = False
-        snow.append({"name": st[0], "temp": mn})
-    
+        mn = _mn(_fv(results, st[0], "ecmwf", "low")[0], _fv(results, st[0], "cma", "low")[0])
+        if mn is not None and mn < 0: snow_ok = False
+        snow.append({"name": st[0], "temp": None if mn is None else int(mn)})
+
     # ── 上游来水 ──
     upstream = []
     for st in CFG.get("upstream", []):
-        er = _fv(results, st[0], "ecmwf", "rain")[0]
-        cr = _fv(results, st[0], "cma", "rain")[0]
-        upstream.append({"name": st[0], "rain": round(max(er,cr), 1)})
-    
+        v = _mx(_fv(results, st[0], "ecmwf", "rain")[0], _fv(results, st[0], "cma", "rain")[0])
+        upstream.append({"name": st[0], "rain": None if v is None else round(v, 1)})
+
     # ── 光伏 ──
     solar = {"days": day_labels, "series": []}
     for st in CFG.get("solar", []):
         er = _fv(results, st[0], "ecmwf", "rad")
         cr = _fv(results, st[0], "cma", "rad")
-        solar["series"].append({"name": f"{st[0]}(E)", "data": [round(v) for v in er[:FORECAST_DAYS]], "type": "ecmwf"})
-        solar["series"].append({"name": f"{st[0]}(C)", "data": [round(v) for v in cr[:FORECAST_DAYS]], "type": "cma"})
-    
+        solar["series"].append({"name": f"{st[0]}(E)", "data": [None if v is None else round(v) for v in er[:FORECAST_DAYS]], "type": "ecmwf"})
+        solar["series"].append({"name": f"{st[0]}(C)", "data": [None if v is None else round(v) for v in cr[:FORECAST_DAYS]], "type": "cma"})
+
     # ── 风电 ──
     wind = {"days": day_labels, "series": []}
     for st in CFG.get("wind_farms", []):
         ew = _fv(results, st[0], "ecmwf", "wind")
         cw = _fv(results, st[0], "cma", "wind")
-        wind["series"].append({"name": f"{st[0]}(E)", "data": [round(v,1) for v in ew[:FORECAST_DAYS]], "type": "ecmwf"})
-        wind["series"].append({"name": f"{st[0]}(C)", "data": [round(v,1) for v in cw[:FORECAST_DAYS]], "type": "cma"})
-    
+        wind["series"].append({"name": f"{st[0]}(E)", "data": [None if v is None else round(v,1) for v in ew[:FORECAST_DAYS]], "type": "ecmwf"})
+        wind["series"].append({"name": f"{st[0]}(C)", "data": [None if v is None else round(v,1) for v in cw[:FORECAST_DAYS]], "type": "cma"})
+
     # ── 研判文本 ──
     judgements = _build_judgements(results)
-    
+
     # ── 盆地高温 ──
     hotspots = []
     for hs in CFG.get("basin_hotspots", []):
-        eh = _fv(results, hs[0], "ecmwf", "high")[0]
-        ch = _fv(results, hs[0], "cma", "high")[0]
-        hotspots.append({"name": hs[0], "temp": int(max(eh, ch))})
-    
+        v = _mx(_fv(results, hs[0], "ecmwf", "high")[0], _fv(results, hs[0], "cma", "high")[0])
+        hotspots.append({"name": hs[0], "temp": None if v is None else int(v)})
+
     return {
         "date": today.strftime("%m/%d"),
         "quality": _quality_tag(fetched["quality"]),
@@ -658,16 +774,16 @@ body{{background:#0f0f1a;color:#d0d0d0;font:14px/1.6 -apple-system,PingFang SC,M
 '''
 
     # 盆地高温
-    hs_text = "  ".join(f"{h['name']}{h['temp']}°" for h in data["hotspots"])
+    hs_text = "  ".join(f"{h['name']}{_fmt(h['temp'])}°" for h in data["hotspots"])
     html += f'<div class="info-card"><h4>🔥 盆地腹地高温</h4><div class="val">{hs_text}</div></div>\n'
 
     # 融雪
-    sn_text = "  ".join(f"{s['name']}{s['temp']}°" for s in data["snow"])
+    sn_text = "  ".join(f"{s['name']}{_fmt(s['temp'])}°" for s in data["snow"])
     sn_status = "正常" if data["snow_ok"] else "⚠️低温"
     html += f'<div class="info-card"><h4>🏔 融雪监测</h4><div class="val">{sn_text}<br>→ {sn_status}</div></div>\n'
 
     # 上游来水
-    up_text = "  ".join(f"{u['name']}{u['rain']:.0f}mm" for u in data["upstream"])
+    up_text = "  ".join(f"{u['name']}{_fmt(u['rain'])}mm" for u in data["upstream"])
     html += f'<div class="info-card"><h4>💧 上游来水区</h4><div class="val">{up_text}<br>→ 来水温和</div></div>\n'
 
     html += '</div>\n\n'
@@ -703,7 +819,7 @@ body{{background:#0f0f1a;color:#d0d0d0;font:14px/1.6 -apple-system,PingFang SC,M
     _wind_series_js = ",\n    ".join(_wind_js_parts)
     
     st_count = len(_build_station_list())
-    html += f'<div class="footer">ECMWF IFS + CMA GRAPES · {st_count}站 · {data["date"]} 08:30</div>'
+    html += f'<div class="footer">ECMWF IFS + CMA GRAPES · {st_count}站 · {data["date"]} {_now_hm()}</div>'
     
     # ── ECharts 图表脚本 ──
     html += f'''</div>
@@ -842,5 +958,5 @@ if __name__ == "__main__":
     except Exception:
         log.critical(f"脚本异常退出:\n{traceback.format_exc()}")
         # 最后兜底——输出一行告警
-        print(f"⚠ 天气简报生成失败 ({date.today().strftime('%m-%d')} 08:30)")
+        print(f"⚠ 天气简报生成失败 ({date.today().strftime('%m-%d')} {_now_hm()})")
         sys.exit(1)
