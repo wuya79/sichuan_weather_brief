@@ -394,6 +394,15 @@ def _fv(results, name, model, field, default=None):
     return [d.get(field, default) if d else default for d in _fc(results, name, model)]
 
 
+def _cval(results, name, field, i):
+    """CMA 某日值；缺测时用 ECMWF 同日值顶替。返回 (值, 是否替代)。"""
+    c = _fv(results, name, "cma", field)[i]
+    if c is not None:
+        return c, False
+    e = _fv(results, name, "ecmwf", field)[i]
+    return (e, True) if e is not None else (None, False)
+
+
 def _mx(*vals):
     """可用值取最大；全缺返回 None"""
     xs = [v for v in vals if v is not None]
@@ -533,6 +542,7 @@ def format_markdown(fetched):
         return f"━━━ 四川交易天气简报 {td} ━━━\n\n⚠ 气象数据暂不可用\n请参考昨日报告或手动查看中央气象台\n\n生成时间: {td} {_now_hm()}"
 
     lines = [f"━━━ 四川交易天气简报 {td} ━━━"]
+    sub_used = False
     if fetched.get("from_cache"):
         _e, _c, _t = quality["ecmwf_ok"], quality["cma_ok"], quality["total"]
         _why = "今日取数失败" if _e == 0 and _c == 0 else f"今日取数不完整（E{_e}/{_t} C{_c}/{_t}）"
@@ -574,7 +584,12 @@ def format_markdown(fetched):
         ch = _fv(results, st[0], "cma", "high")
         if not any(v is not None for v in eh[:3] + ch[:3]): continue
         e_part = "/".join(_fmt(h) for h in eh[:3]) if any(v is not None for v in eh[:3]) else "无数据"
-        c_part = "/".join(_fmt(h) for h in ch[:3]) if any(v is not None for v in ch[:3]) else "无数据"
+        _ci = [_cval(results, st[0], "high", i) for i in range(3)]
+        if any(v is not None for v, _s in _ci):
+            c_part = "/".join(_fmt(v) + ("*" if s else "") for v, s in _ci)
+            sub_used = sub_used or any(s for _v, s in _ci)
+        else:
+            c_part = "无数据"
         icons = "".join(_temp_icon(_mx(eh[i], ch[i])) for i in range(3) if _mx(eh[i], ch[i]) is not None)
         lines.append(f"  {st[0]:4s}  {e_part}  |  {c_part}  {icons}")
 
@@ -595,13 +610,15 @@ def format_markdown(fetched):
     lines.append(f"\n💧 水电区域（降雨mm→入库滞后 / ECMWF·CMA）")
     for rs in CFG.get("reservoirs", []):
         er = _fv(results, rs[0], "ecmwf", "rain")[0]
-        cr = _fv(results, rs[0], "cma", "rain")[0]
+        cr_raw = _fv(results, rs[0], "cma", "rain")[0]
+        cr, csub = _cval(results, rs[0], "rain", 0)
+        if csub: sub_used = True
         basin = rs[3] if len(rs) > 3 else ""
         lag = LAG.get(basin, "")
         edir = _rain_dir(er); cdir = _rain_dir(cr)
-        div = " ⚠" if _divergence(er, cr) else ""
+        div = " ⚠" if _divergence(er, cr_raw) else ""
         pillar = "🔷" if len(rs) > 4 and rs[4] else "  "
-        lines.append(f"  {pillar}{rs[0]:6s}  E{_fmt(er)}/C{_fmt(cr)}mm  {lag:5s}  {edir}/{cdir}{div}")
+        lines.append(f"  {pillar}{rs[0]:6s}  E{_fmt(er)}/C{_fmt(cr)}{'*' if csub else ''}mm  {lag:5s}  {edir}/{cdir}{div}")
 
     up_parts = []
     for st in CFG.get("upstream", []):
@@ -619,19 +636,28 @@ def format_markdown(fetched):
     # ─── ☀️ 光伏 ───
     lines.append(f"\n☀️ 光伏（辐照度W/m² D→D+1 / ECMWF·CMA）")
     for st in CFG.get("solar", []):
-        er = _fv(results, st[0], "ecmwf", "rad"); cr = _fv(results, st[0], "cma", "rad")
-        lines.append(f"  {st[0]:6s}  E{_fmt(er[0])}→{_fmt(er[1])}/C{_fmt(cr[0])}→{_fmt(cr[1])}  {_solar_judge(er[0])}/{_solar_judge(cr[0])}")
+        er = _fv(results, st[0], "ecmwf", "rad")
+        c0, s0 = _cval(results, st[0], "rad", 0)
+        c1, s1 = _cval(results, st[0], "rad", 1)
+        if s0 or s1: sub_used = True
+        lines.append(f"  {st[0]:6s}  E{_fmt(er[0])}→{_fmt(er[1])}/C{_fmt(c0)}{'*' if s0 else ''}→{_fmt(c1)}{'*' if s1 else ''}  {_solar_judge(er[0])}/{_solar_judge(c0)}")
 
     # ─── 💨 风电 ───
     lines.append(f"\n💨 风电（风速m/s D→D+1 / ECMWF·CMA）")
     for st in CFG.get("wind_farms", []):
-        ew = _fv(results, st[0], "ecmwf", "wind"); cw = _fv(results, st[0], "cma", "wind")
-        lines.append(f"  {st[0]:6s}  E{_fmt(ew[0], '.1f')}→{_fmt(ew[1], '.1f')}/C{_fmt(cw[0], '.1f')}→{_fmt(cw[1], '.1f')}  {_wind_judge(ew[0])}/{_wind_judge(cw[0])}")
+        ew = _fv(results, st[0], "ecmwf", "wind")
+        c0, s0 = _cval(results, st[0], "wind", 0)
+        c1, s1 = _cval(results, st[0], "wind", 1)
+        if s0 or s1: sub_used = True
+        lines.append(f"  {st[0]:6s}  E{_fmt(ew[0], '.1f')}→{_fmt(ew[1], '.1f')}/C{_fmt(c0, '.1f')}{'*' if s0 else ''}→{_fmt(c1, '.1f')}{'*' if s1 else ''}  {_wind_judge(ew[0])}/{_wind_judge(c0)}")
 
     # ─── 📊 综合研判 ───
     lines.append(f"\n📊 综合研判")
     for j in _build_judgements(results):
         lines.append(f"  {j}")
+
+    if sub_used:
+        lines.append("\n* CMA 缺测，用 ECMWF 同日值替代")
 
     _src = "ECMWF+CMA（缓存）" if fetched.get("from_cache") else "ECMWF+CMA"
     lines.append(f"\n数据: {_src} | {_quality_tag(quality)} | {td} {_now_hm()}")
@@ -650,6 +676,16 @@ def _build_dashboard_data(fetched):
     day_labels = [(today + timedelta(days=i)).strftime("%m/%d") for i in range(FORECAST_DAYS)]
 
     # ── 温度卡片 ──
+    cma_sub_any = False
+    for st in CFG.get("load_cities", []):
+        for i in range(FORECAST_DAYS):
+            _v, _s = _cval(results, st[0], "high", i)
+            if _s:
+                cma_sub_any = True
+                break
+        if cma_sub_any:
+            break
+
     temp_cards = []
     for st in CFG.get("load_cities", []):
         eh = _fv(results, st[0], "ecmwf", "high")
@@ -721,6 +757,7 @@ def _build_dashboard_data(fetched):
         "quality": _quality_tag(fetched["quality"]),
         "from_cache": fetched.get("from_cache", False),
         "cache_saved_at": fetched.get("cache_saved_at"),
+        "cma_sub_note": "CMA 缺测，文字简报用 ECMWF 替代(*)" if cma_sub_any else "",
         "elapsed": "—",
         "temp_cards": temp_cards,
         "temp_trend": temp_trend,
@@ -741,6 +778,7 @@ def generate_html(fetched, elapsed=0.0):
     data["elapsed"] = f"{elapsed:.0f}s"
     data_json = json.dumps(data, ensure_ascii=False)
     _cache_banner = f'<span>⚠ 缓存 {data["cache_saved_at"]}</span>' if data.get("from_cache") else ''
+    _cma_banner = '<span>CMA缺测→文字E替代(*)</span>' if data.get("cma_sub_note") else ''
     
     html = f'''<!DOCTYPE html>
 <html lang="zh-CN">
@@ -822,7 +860,7 @@ body{{background:#0f0f1a;color:#d0d0d0;font:14px/1.6 -apple-system,PingFang SC,M
 <div class="header">
   <h1>🌤️ 四川电力交易天气简报 {data["date"]}</h1>
   <div class="meta">
-    <span>ECMWF + CMA</span><span>{data["quality"]}</span><span>耗时 {data["elapsed"]}</span>{_cache_banner}
+    <span>ECMWF + CMA</span><span>{data["quality"]}</span><span>耗时 {data["elapsed"]}</span>{_cache_banner}{_cma_banner}
   </div>
 </div>
 <div class="container">
