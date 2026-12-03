@@ -13,6 +13,7 @@
 import json, yaml, sys, os, time, logging, traceback
 from datetime import date, datetime, timedelta
 from urllib.request import urlopen
+from urllib.error import HTTPError
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 
@@ -58,19 +59,24 @@ def _load_config():
 CFG = _load_config()
 TH  = CFG["thresholds"]
 LAG = CFG["basin_lag"]
-FORECAST_DAYS = 5  # D → D+4
-API_DAYS      = 5
+FORECAST_DAYS = 5  # D → D+4（展示）
+API_DAYS      = 6  # 多取 1 天：次日缓存回退时仍能覆盖完整 D+4
 FORECAST_URL  = "https://api.open-meteo.com/v1/forecast"
 FALLBACK_URL  = "https://single-runs-api.open-meteo.com/v1/forecast"  # 同源另一入口，实测同一 run 数值一致
 ARCHIVE_URL   = "https://archive-api.open-meteo.com/v1/archive"
-API_TIMEOUT   = 10
+API_TIMEOUT   = 5       # 单请求超时（与探针一致）：故障时快速失败，不让 10s×重试拖垮整批
 API_RETRIES   = 1
 PROBE_TIMEOUT   = 5     # 入口预检：5s 内判死，不再逐请求各烧 22s
 BATCH_RETRY_WAIT = 60   # 整批重试前的等待
-RETRY_BUDGET_SEC = 90   # 首批耗时超过 90s 就不再重试：慢失败重试只会更慢，且会拖进 09:12 起的密集任务
+RETRY_DEADLINE_HM = "09:12"  # 早间密集任务起点：整批重试不得越过该时刻
+RETRY_MIN_SEC     = 240      # 距 09:12 至少留 240s（60s 等待 + 最坏批次 ~150s + 余量）才允许重试
+CACHE_PATH     = os.path.join(DATA_DIR, "weather_cache.json")  # 当日取数失败时的昨日兜底
+CACHE_OK_RATIO = 0.7    # 任一模型成功率 ≥70% 才刷新缓存（对齐日报）；低于则回退最近完整快照
+CACHE_MAX_HOURS = 36    # 缓存超过 36h 作废：避免拿很旧的预报当今日数据
 
-_PROBE_QS = ("?latitude=30.57&longitude=104.06&hourly=temperature_2m"
-             "&forecast_days=1&models=ecmwf_ifs&timezone=Asia/Shanghai")
+_PROBE_BASE = "?latitude=30.57&longitude=104.06&hourly=temperature_2m&forecast_days=1&timezone=Asia/Shanghai"
+_PROBE_QS_E = _PROBE_BASE + "&models=ecmwf_ifs"
+_PROBE_QS_C = _PROBE_BASE + "&models=cma_grapes_global"
 _ERR_COUNTER = defaultdict(int)
 
 # ═══════════════════════════════════════════
@@ -99,29 +105,42 @@ def _utc_run_candidates(n=4):
     return [(base - timedelta(hours=6 * i)).strftime("%Y-%m-%dT%H:%M") for i in range(n)]
 
 
+def _retry_secs_left(now=None):
+    """距早间 09:12 密集任务窗口的剩余秒数；已过点返回 0。"""
+    now = now or datetime.now()
+    h, m = map(int, RETRY_DEADLINE_HM.split(":"))
+    deadline = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return max(0.0, (deadline - now).total_seconds())
+
+
 def _probe_source():
-    """选定本次运行的数据入口，返回 (base_url, run|None, ok)。
+    """选定本次运行的数据入口，返回 (base_url, run_e, run_c, ok)。
 
     主域名在 PROBE_TIMEOUT 内无响应时，切到 single-runs-api（同一数据源的另一个
-    入口，实测同一 run 与主域名数值完全一致），并锁定最近一个可用 run。
-    2026-11-14 08:30 事故：api.open-meteo.com 解析到不可达 IP，80 个请求各烧 22s
-    才失败，整批白等 188s。预检把这一段压到 5s 以内。
-
-    ok=False 表示两个入口都探不通，此时上层不做整批重试（重试也取不到值，
-    只会把 morning 窗口的耗时拉长）。
+    入口，实测同一 run 与主域名数值完全一致）。兜底入口必须带 run，且 ECMWF 与
+    CMA 发布时次不同：共用一个 ECMWF run 会让 CMA 整批 400（11 月多天 C0/40 的根因，
+    2026-12-03 实测 cma 不支持 ecmwf 的 00:00 run）。所以这里按模型分别锁定 run。
+    ok=False 表示两个入口都探不通，此时上层不做整批重试。
     """
-    if _quick_ok(FORECAST_URL + _PROBE_QS, PROBE_TIMEOUT):
+    if _quick_ok(FORECAST_URL + _PROBE_QS_E, PROBE_TIMEOUT):
         log.info("入口: 主域名 api.open-meteo.com 正常")
-        return FORECAST_URL, None, True
+        return FORECAST_URL, None, None, True
 
     log.warning(f"入口: 主域名 {PROBE_TIMEOUT}s 无响应，切兜底 single-runs-api")
+    run_e = run_c = None
     for run in _utc_run_candidates():
-        if _quick_ok(f"{FALLBACK_URL}{_PROBE_QS}&run={run}", PROBE_TIMEOUT):
-            log.info(f"入口: 兜底可用 run={run}")
-            return FALLBACK_URL, run, True
+        if run_e is None and _quick_ok(f"{FALLBACK_URL}{_PROBE_QS_E}&run={run}", PROBE_TIMEOUT):
+            run_e = run
+        if run_c is None and _quick_ok(f"{FALLBACK_URL}{_PROBE_QS_C}&run={run}", PROBE_TIMEOUT):
+            run_c = run
+        if run_e and run_c:
+            break
+    if run_e:
+        log.info(f"入口: 兜底可用 ECMWF run={run_e} / CMA run={run_c or '无'}")
+        return FALLBACK_URL, run_e, run_c, True
 
     log.error("入口: 主域名与兜底均不可用，按原路径继续（不做整批重试）")
-    return FORECAST_URL, None, False
+    return FORECAST_URL, None, None, False
 
 
 def _api_fetch(lat, lon, model=None, archive=False, base_url=None, run=None):
@@ -147,6 +166,23 @@ def _api_fetch(lat, lon, model=None, archive=False, base_url=None, run=None):
                 if run: url += f"&run={run}"
             with urlopen(url, timeout=API_TIMEOUT) as resp:
                 return json.loads(resp.read().decode())
+        except HTTPError as e:
+            if e.code == 429:
+                # 429 是配额/分钟窗口拒绝：2s 后重试等于再撞同一堵墙，直接抛给整批重试（等 60s）
+                try:
+                    body = e.read().decode("utf-8", "ignore")[:160]
+                except Exception:
+                    body = ""
+                ra = (e.headers.get("Retry-After") if e.headers else "") or "-"
+                _ERR_COUNTER[f"HTTP429 Retry-After={ra} body={body[:100]}"] += 1
+                raise
+            try:
+                body = e.read().decode("utf-8", "ignore")[:100]
+            except Exception:
+                body = ""
+            _ERR_COUNTER[f"HTTPError {e.code}: {(body or str(e))[:80]}"] += 1
+            if attempt < API_RETRIES:
+                time.sleep(2)
         except Exception as e:
             _ERR_COUNTER[f"{type(e).__name__}: {str(e)[:60]}"] += 1
             if attempt < API_RETRIES:
@@ -196,6 +232,39 @@ def _parse_archive(data):
         }
     return result
 
+
+def _save_cache(results, quality):
+    """当日取数成功时保存快照，供次日故障兜底（原子写，避免半截文件）。"""
+    try:
+        payload = {
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "quality": {k: quality.get(k) for k in ("ecmwf_ok", "cma_ok", "archive_ok", "total")},
+            "results": results,
+        }
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, CACHE_PATH)
+    except Exception as e:
+        log.warning(f"缓存写入失败: {e}")
+
+
+def _load_cache():
+    """读取最近一次成功快照；超过 CACHE_MAX_HOURS 视为过期，返回 None。"""
+    try:
+        with open(CACHE_PATH) as f:
+            c = json.load(f)
+        ts = c.get("saved_at")
+        if ts:
+            age_h = (datetime.now() - datetime.fromisoformat(ts)).total_seconds() / 3600
+            if age_h > CACHE_MAX_HOURS:
+                log.warning(f"缓存已过期（{age_h:.1f}h > {CACHE_MAX_HOURS}h），不使用")
+                return None
+        return c
+    except Exception:
+        return None
+
+
 def _build_station_list():
     """从 config 构建统一站点列表 [{name, lat, lon, cat}]"""
     stations = []
@@ -224,20 +293,20 @@ def fetch_all():
     stations = _build_station_list()
     total = len(stations)
     t0 = time.time()
-    src = {"url": None, "run": None}   # 本次运行实际使用的入口，由 _probe_source 决定
+    src = {"url": None, "run_e": None, "run_c": None}   # 本次运行实际使用的入口，由 _probe_source 决定
 
     def _one_station(st):
         r = {}
         # ECMWF
         try:
             r["ecmwf"] = _parse_forecast(_api_fetch(st["lat"], st["lon"], model="ecmwf_ifs",
-                                                    base_url=src["url"], run=src["run"]))
+                                                    base_url=src["url"], run=src["run_e"]))
         except Exception:
             r["ecmwf"] = None
         # CMA
         try:
             r["cma"] = _parse_forecast(_api_fetch(st["lat"], st["lon"], model="cma_grapes_global",
-                                                  base_url=src["url"], run=src["run"]))
+                                                  base_url=src["url"], run=src["run_c"]))
         except Exception:
             r["cma"] = None
         # Archive
@@ -271,23 +340,42 @@ def fetch_all():
             log.warning(f"请求失败类型统计: {dict(_ERR_COUNTER)}")
         return results, quality
 
-    src["url"], src["run"], probe_ok = _probe_source()
+    src["url"], src["run_e"], src["run_c"], probe_ok = _probe_source()
     results, quality = _run_batch()
 
-    # 整批全失败 → 重探入口再跑一次。两个约束：
-    #   1) 只在预检通过的前提下重试（两个入口都探不通时重试没有意义，只会拖长耗时）
-    #   2) 起跑后 RETRY_BUDGET_SEC 内才允许，避免挤占 09:12 起的密集任务
+    # 整批重试（成功率<50%）——两个约束：
+    #   1) 只在预检通过的前提下重试（两个入口都探不通时重试没有意义）
+    #   2) 以 09:12 密集任务窗口为硬边界动态算预算（原先固定 90s，4 线程下故障批次 186s 直接吃掉重试）
     _rate_e = quality["ecmwf_ok"] / total if total else 0
     _rate_c = quality["cma_ok"] / total if total else 0
-    if probe_ok and min(_rate_e, _rate_c) < 0.5 \
-            and time.time() - t0 < RETRY_BUDGET_SEC:
+    _left = _retry_secs_left()
+    if probe_ok and min(_rate_e, _rate_c) < 0.5 and _left >= RETRY_MIN_SEC:
         log.warning(f"模型成功率偏低（ECMWF {_rate_e:.0%} / CMA {_rate_c:.0%}，"
-                    f"已用 {time.time()-t0:.0f}s），{BATCH_RETRY_WAIT}s 后重探入口整批重跑一次")
+                    f"已用 {time.time()-t0:.0f}s，距09:12剩{_left/60:.0f}min），"
+                    f"{BATCH_RETRY_WAIT}s 后重探入口整批重跑一次")
         time.sleep(BATCH_RETRY_WAIT)
-        src["url"], src["run"], _ = _probe_source()
+        src["url"], src["run_e"], src["run_c"], _ = _probe_source()
         results, quality = _run_batch()
+    elif min(_rate_e, _rate_c) < 0.5:
+        log.warning(f"模型成功率偏低，但距09:12仅剩 {_left:.0f}s（<{RETRY_MIN_SEC}s），跳过整批重试")
 
-    return {"results": results, "quality": quality}
+    # 缓存兜底（对齐日报 weather.py：任一模型成功率 ≥70% 即刷新，否则回退最近完整快照）
+    ok_any = sum(1 for r in results.values() if r.get("ecmwf") or r.get("cma"))
+    from_cache = False
+    cache_saved_at = None
+    if ok_any >= total * CACHE_OK_RATIO:
+        _save_cache(results, quality)
+    else:
+        cached = _load_cache()
+        if cached and cached.get("results"):
+            results = cached["results"]
+            from_cache = True
+            cache_saved_at = cached.get("saved_at")
+            log.warning(f"当日取数成功率 {ok_any}/{total} 低于 {CACHE_OK_RATIO:.0%}，"
+                        f"回退缓存（{cache_saved_at}）")
+
+    return {"results": results, "quality": quality,
+            "from_cache": from_cache, "cache_saved_at": cache_saved_at}
 
 # ═══════════════════════════════════════════
 # ③ 格式化辅助
@@ -440,11 +528,15 @@ def format_markdown(fetched):
     today_str = today.strftime("%m-%d")
     td = today_str
 
-    # ─── 全模型挂了的兜底 ───
-    if quality["ecmwf_ok"] == 0 and quality["cma_ok"] == 0:
+    # ─── 全模型挂了的兜底（有缓存则继续渲染，但明确标注）───
+    if quality["ecmwf_ok"] == 0 and quality["cma_ok"] == 0 and not fetched.get("from_cache"):
         return f"━━━ 四川交易天气简报 {td} ━━━\n\n⚠ 气象数据暂不可用\n请参考昨日报告或手动查看中央气象台\n\n生成时间: {td} {_now_hm()}"
 
     lines = [f"━━━ 四川交易天气简报 {td} ━━━"]
+    if fetched.get("from_cache"):
+        _e, _c, _t = quality["ecmwf_ok"], quality["cma_ok"], quality["total"]
+        _why = "今日取数失败" if _e == 0 and _c == 0 else f"今日取数不完整（E{_e}/{_t} C{_c}/{_t}）"
+        lines.append(f"⚠ {_why}，以下为缓存数据（{fetched.get('cache_saved_at', '?')} 生成），非今日预报")
 
     # ─── 📌 概况 ───
     cd_eh = _fv(results, "成都", "ecmwf", "high")
@@ -541,7 +633,8 @@ def format_markdown(fetched):
     for j in _build_judgements(results):
         lines.append(f"  {j}")
 
-    lines.append(f"\n数据: ECMWF+CMA | {_quality_tag(quality)} | {td} {_now_hm()}")
+    _src = "ECMWF+CMA（缓存）" if fetched.get("from_cache") else "ECMWF+CMA"
+    lines.append(f"\n数据: {_src} | {_quality_tag(quality)} | {td} {_now_hm()}")
     lines.append("🌐 Web仪表盘\nhttp://118.24.77.156:18080/weather/")
     return "\n".join(lines)
 
@@ -626,6 +719,8 @@ def _build_dashboard_data(fetched):
     return {
         "date": today.strftime("%m/%d"),
         "quality": _quality_tag(fetched["quality"]),
+        "from_cache": fetched.get("from_cache", False),
+        "cache_saved_at": fetched.get("cache_saved_at"),
         "elapsed": "—",
         "temp_cards": temp_cards,
         "temp_trend": temp_trend,
@@ -645,6 +740,7 @@ def generate_html(fetched, elapsed=0.0):
     data = _build_dashboard_data(fetched)
     data["elapsed"] = f"{elapsed:.0f}s"
     data_json = json.dumps(data, ensure_ascii=False)
+    _cache_banner = f'<span>⚠ 缓存 {data["cache_saved_at"]}</span>' if data.get("from_cache") else ''
     
     html = f'''<!DOCTYPE html>
 <html lang="zh-CN">
@@ -726,7 +822,7 @@ body{{background:#0f0f1a;color:#d0d0d0;font:14px/1.6 -apple-system,PingFang SC,M
 <div class="header">
   <h1>🌤️ 四川电力交易天气简报 {data["date"]}</h1>
   <div class="meta">
-    <span>ECMWF + CMA</span><span>{data["quality"]}</span><span>耗时 {data["elapsed"]}</span>
+    <span>ECMWF + CMA</span><span>{data["quality"]}</span><span>耗时 {data["elapsed"]}</span>{_cache_banner}
   </div>
 </div>
 <div class="container">
